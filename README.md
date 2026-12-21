@@ -105,7 +105,7 @@ flowchart TD
 
 ### Step 1: Clone Repository
 ```powershell
-git clone https://github.com/Anish-Shrestha/IndicRAG-QA.git
+https://github.com/Anish-IT-eng/IndicRAG.git
 cd IndicRAG-QA
 ```
 
