@@ -35,9 +35,15 @@ htmlcov/
 *.xml
 
 # Data directories (large, managed separately)
+*.db
+*.sqlite
+*.sqlite3
+data/
 backend/data/db/
 backend/data/indexes/
 backend/data/uploads/
+backend/data/backups/
+backend/data/temp_m8/
 # Keep official/ structure but not the PDFs
 backend/data/official/*.pdf
 # Keep dataset/ structure but not results

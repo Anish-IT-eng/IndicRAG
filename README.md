@@ -1,208 +1,273 @@
 # IndicRAG-QA
 
-**Evidence-Grounded Cross-Lingual Question Answering for Indic and Code-Mixed Languages**
+Evidence-grounded, cross-lingual Retrieval-Augmented Generation (RAG) system for academic regulations and institutional PDFs across **English, Hindi (Devanagari), Romanized Hindi, and code-mixed Hinglish**.
+Combines hybrid lexical + multilingual dense retrieval, bounded multi-hop relationship reasoning, local Ollama LLM inference, and page-level citation verification with deterministic abstention.
 
-> Academic Regulatory Research Prototype · Final Submission Candidate · Release 1.0  
-> Status: **`SUBMISSION_READY`**
-
----
-
-## 1. Executive Summary & Problem Statement
-
-Academic institutions and universities publish essential student policies, examination schedules, grading criteria, and ordinances across fragmented, semi-structured PDF documents. Students and faculty frequently query these regulations in cross-lingual modes—including English, Hindi (Devanagari), Romanized Hindi, and code-mixed Hinglish.
-
-Standard Retrieval-Augmented Generation (RAG) pipelines fail on academic regulations due to:
-1. **Loss of Tabular and Coordinate Structure:** Standard chunking destroys row-column relationships in academic calendars and fee schedules.
-2. **Cross-Clause and Regulatory Dependencies:** Regulations frequently condition rules or provide exceptions across different pages or notifications (e.g., standard attendance thresholds conditioned by medical relaxation clauses).
-3. **Hallucination & Provenance Gaps:** Large Language Models invent plausible policies when evidence is absent, failing institutional auditability requirements.
-4. **Cross-Lingual Misalignment:** Term variations and script mixing lead to retrieval failure or incorrect event selection.
-
-**IndicRAG-QA** solves these challenges by combining:
-- **Hierarchical Layout & Tabular Extraction (R1)** preserving cell coordinates and parent-document hierarchies.
-- **Typed Relationship Graphs (R2/R3)** storing explicit semantic regulatory links (`CONDITION_FOR`, `EXCEPTION_TO`, `SCHEDULE_FOR`, `SUPERSEDES`).
-- **Bounded Multi-Hop Reasoning (R4/R4.1)** with strictly enforced limits ($k \le 3$ hops, $|P| \le 12$ evidence budget).
-- **Sequential Fallback Architecture:** User Uploads (Stage 1) $\to$ Authoritative Institutional Corpus (Stage 2) $\to$ Safe Institutional Abstention (Stage 3).
-- **Multi-Tenant Security:** Strict isolation ensuring users cannot query or manipulate documents across tenant boundaries.
-- **Traceable Citations & Verification:** 100% of asserted factual claims are tied directly to source filenames, pages, and clauses.
+![IndicRAG-QA Web UI](docs/ui_screenshot_redesigned.png)
 
 ---
 
-## 2. High-Level System Architecture
+## Overview
+
+Universities publish attendance rules, grading ordinances, and academic calendars across fragmented PDFs with dense tables and cross-clause exceptions. **IndicRAG-QA** is a local-first FastAPI + vanilla JS RAG application designed around **Bennett University** academic regulations (and arbitrary user-uploaded PDFs such as institutional Self Study Reports or course policies).
+
+> **Corpus Note:** The 7 official Bennett University regulatory PDFs (e.g., *SCSET Academic Rules*, *Notification 307/2022*, *Academic Calendar 2026–27*, *First Ordinance 2016*, *UFM Guidelines 2024*) are excluded from version control (`backend/data/official/*.pdf` in `.gitignore`). To query the official corpus, place institutional PDFs in `backend/data/official/` and ingest them, or upload any PDF directly via the web UI (`POST /uploads`).
+
+---
+
+## System Architecture
 
 ```mermaid
 flowchart TD
-    subgraph UI ["User Experience Layer"]
-        User["User / Student / Faculty"]
-        SPA["Frontend SPA (HTML5 / CSS3 / ES6 JS)"]
-        User --> SPA
+    User["User (Browser SPA at 127.0.0.1:8000)"] -->|"POST /uploads"| Ingest["PDF & Table Ingestion Pipeline\n(PyMuPDF / pypdf + SQLite + Dual Index)"]
+    User -->|"POST /query"| Orch["Sequential Retrieval Orchestrator"]
+    User -->|"POST /feedback"| Feedback["Conversational Feedback & Repair"]
+
+    subgraph Retrieval ["3-Stage Sequential Retrieval & Reasoning"]
+        Orch --> Stage1{"Stage 1: User Uploads\n(Scoped by user_id)"}
+        Stage1 -- "Sufficient" --> CECI["CECI Evidence Controller"]
+        Stage1 -- "Missing / Partial" --> Stage2["Stage 2: Official Corpus Fallback"]
+
+        Stage2 --> QProc["Multilingual Query Processor\n(Script Detection, Normalization, Date Expansion)"]
+        QProc --> MHR["Bounded Multi-Hop Reasoner\n(max 3 hops, max 12 passages)"]
+        MHR --> Hybrid["Hybrid Search\n(BM25Okapi + Multilingual MiniLM FAISS/NumPy)"]
+        Hybrid --> RRF["Reciprocal Rank Fusion (RRF)"]
+        RRF --> Route{"Adaptive Rerank Router"}
+        Route -- "English / Latin" --> CrossEnc["CrossEncoder Reranker\n(ms-marco-MiniLM-L-6-v2)"]
+        Route -- "Devanagari Hindi (Adaptive)" --> BiEnc["Direct Multilingual Bi-Encoder Ranking"]
+        CrossEnc --> Graph["SQLite Relationship Graph\n(Conditions, Exceptions, Supersedes)"]
+        BiEnc --> Graph
+        Graph --> CECI
+        CECI -- "Insufficient / Missing" --> Abstain["Stage 3: Deterministic Abstention\n(UNANSWERABLE)"]
     end
 
-    subgraph Gateway ["FastAPI Gateway (Port 8000)"]
-        SPA -->|"HTTP POST /uploads"| Ingestion["Document Ingestion Pipeline"]
-        SPA -->|"HTTP POST /query"| SequentialOrch["Sequential Retrieval Orchestrator"]
-        SPA -->|"HTTP POST /feedback"| FeedbackEngine["Conversational Feedback Engine"]
-        SPA -->|"HTTP DELETE /documents/{id}"| DeletionService["Tenant Deletion Service"]
+    subgraph Generation ["Grounded Generation & Verification"]
+        CECI -- "Sufficient / Conflicting" --> LLM["Local Ollama LLM (qwen2.5:3b)"]
+        LLM --> CitVal["Citation & Claim Grounding Validator\n([Source: passage_id, page X])"]
+        CitVal --> Resp["Structured JSON Response + UI Citations"]
     end
 
-    subgraph Orchestrator ["Sequential Retrieval & Reasoning"]
-        SequentialOrch --> CheckUploads{"Stage 1: User Uploads?"}
-        CheckUploads -- "Sufficient Evidence" --> CECI1["CECI Evidence Controller"]
-        CheckUploads -- "Missing / Insufficient" --> Stage2Corpus["Stage 2: Official Corpus Fallback"]
-
-        Stage2Corpus --> QueryProcessor["Multilingual Query Understanding Engine"]
-        QueryProcessor --> MultiHopReasoner["Bounded Multi-Hop Reasoner (k<=3, |P|<=12)"]
-        
-        MultiHopReasoner --> HybridSearch["Hybrid Retriever (BM25 + FAISS Dense)"]
-        HybridSearch --> RRF["Reciprocal Rank Fusion (RRF)"]
-        RRF --> Reranker["Production CrossEncoder Reranker (ms-marco-MiniLM-L-6-v2)"]
-        Reranker --> GraphTraversal["Relationship Graph Traversal (SQLite)"]
-        GraphTraversal --> CECI2["CECI Evidence Controller"]
-        
-        CECI2 -- "Insufficient / Missing" --> Stage3Abstain["Stage 3: Institutional Abstention (UNANSWERABLE)"]
-    end
-
-    subgraph Generation ["Grounded Generation & Auditing"]
-        CECI2 -- "Sufficient Evidence" --> Generator["Answer Generator (Local Ollama qwen2.5:3b)"]
-        Generator --> CitationAuditor["Citation Validator & Grounding Auditor"]
-        CitationAuditor --> ResponseAssembler["Response Assembler"]
-    end
-
-    ResponseAssembler --> SPA
-    Stage3Abstain --> SPA
+    Resp --> User
+    Abstain --> User
 ```
 
 ---
 
-## 3. Essential System Features
+## Key Features
 
-| Feature | Description | Architecture Milestones |
-|:---|:---|:---:|
-| **Feature 1: Document Upload & Ingestion** | Full PDF extraction with table grid reconstruction, heading hierarchy, dual BM25/FAISS indexing, status polling, and cascading multi-tenant deletion. | R1, R3 |
-| **Feature 2: Document-Aware Sequential Fallback** | Prioritizes user uploads (Stage 1). If missing or insufficient, automatically falls back to official university corpus (Stage 2). If evidence remains missing, triggers institutional abstention (Stage 3). | Architecture Core |
-| **Feature 3: Multilingual Query Understanding** | Normalizes and cross-lingually aligns English, Hindi (Devanagari), Romanized Hindi, and Hinglish. Disambiguates calendar events and regulatory terms. | Architecture, R6 |
-| **Feature 4: Hybrid Retrieval & Production Reranking** | Merges BM25 lexical precision and FAISS dense semantic embeddings using Reciprocal Rank Fusion (RRF) followed by `ms-marco-MiniLM-L-6-v2` cross-encoder reranking. | R3 |
-| **Feature 5: Relationship & Multi-Hop Reasoning** | Traverses typed edges in SQLite with hard computational bounds ($k \le 3$, $|P| \le 12$). Synthesizes multi-condition disclosures and calendar schedules. | R4, R4.1, R4.1.1 |
-| **Feature 6: Evidence-Grounded Generation & Abstention** | Local LLM (`qwen2.5:3b`) grounded strictly in retrieved context. Enforces citations `[Filename, Page, Clause]`. Returns deterministic abstention on out-of-corpus queries. | Architecture, R2.1 |
-| **Feature 7: Conversational Feedback & Repair** | Multi-turn feedback classifier (`affirmation`, `clarification`, `correction`). Expands context from prior conversation turns and re-evaluates claims. | R5 |
-| **Feature 8: Frontend Single-Page Application** | Zero-dependency, responsive web UI mounted directly from FastAPI at root `/`. Supports drag-and-drop PDF upload, document deletion, interactive chat, and clickable citations. | Architecture |
-
----
-
-## 4. System Requirements
-
-| Component | Specification |
-|:---|:---|
-| **Operating System** | Windows 10/11, Linux (Ubuntu 20.04+), or macOS |
-| **Python** | 3.10, 3.11, or 3.12+ (tested with Python 3.13 via Anaconda) |
-| **Local LLM Engine** | [Ollama](https://ollama.com/) (v0.3.0 or later) |
-| **Active LLM Model** | `qwen2.5:3b` (installed locally in Ollama) |
-| **RAM** | 16 GB minimum recommended |
-| **GPU** | Optional (local CPU inference supported out of the box) |
+| Feature | Implementation Summary |
+| :--- | :--- |
+| **Structure-Aware PDF & Table Ingestion** | Extracts text, page numbers, headings, and coordinate-preserved tables via `PyMuPDF` (with pure-Python `pypdf` fallback), storing parent/child chunks and relationships in SQLite. |
+| **3-Stage Sequential Fallback** | Searches user-uploaded PDFs first (Stage 1), falls back to or reconciles with the official corpus when evidence is missing/partial (Stage 2), and abstains cleanly when neither corpus supports an answer (Stage 3). |
+| **Cross-Lingual Query Processing** | Detects English, Devanagari Hindi, Romanized Hindi, and code-mixed Hinglish (`langdetect` + Unicode/lexical heuristics), normalizes Unicode/dates/abbreviations, and decomposes multi-part queries. |
+| **Hybrid Retrieval + Optional FAISS** | Combines `BM25Okapi` lexical search and 384-dim `paraphrase-multilingual-MiniLM-L12-v2` dense embeddings via RRF. Automatically falls back to vectorized NumPy cosine similarity if FAISS native DLLs are blocked by OS policy. |
+| **Bounded Multi-Hop Reasoning** | Traverses typed SQLite regulatory edges (`CONDITION_FOR`, `EXCEPTION_TO`, `SCHEDULE_FOR`, `SUPERSEDES`) capped at **at most 3 hops and 12 evidence passages** to prevent context bloat. |
+| **Grounded Generation & Citation Audit** | Prompts local Ollama (`qwen2.5:3b`) strictly from retrieved passages, verifies `[Source: passage_id, page X]` citations against the database, and triggers a bounded retry or abstention if citations are missing. |
+| **Standalone Web UI** | Single-page HTML/CSS/JS frontend (`frontend/index.html`) served directly by FastAPI at `/` with PDF upload, collection scoping, interactive chat, and clickable page-level citations. |
 
 ---
 
-## 5. Installation and Setup Guide
+## Technical Methodology: Cross-Lingual Handling & Security Model
 
-### Step 1: Clone Repository
-```powershell
-git clone https://github.com/Anish-Shrestha/IndicRAG-QA.git
-cd IndicRAG-QA
-```
+### How Hindi & Hinglish Queries Reach the English CrossEncoder
+- **Shared Multilingual Embedding Space:** Dense retrieval uses `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` (384 dimensions), which maps English, Devanagari Hindi, Romanized Hindi, and Hinglish into a shared semantic space.
+- **Pre-Reranking Normalization:** Before retrieval, [processor.py](backend/app/query/processor.py) applies Unicode NFC normalization, expands common Hinglish/academic abbreviations (`sem` → `semester`, `exam` → `examination`), normalizes natural-language dates into `DD-MM-YYYY`, and scores query complexity to trigger Multi-Query Retrieval (MQR) for code-mixed inputs.
+- **English CrossEncoder Trade-off & Adaptive Bypass:** Because `cross-encoder/ms-marco-MiniLM-L-6-v2` is trained on English MS MARCO pairs, it scores Devanagari Hindi queries poorly against English PDFs. The adaptive routing mode (`rerank_strategy="adaptive_e6b"` in [engine.py](backend/app/retrieval/engine.py)) detects Devanagari script and routes those queries directly to multilingual bi-encoder ranking, while retaining the CrossEncoder for English and Latin-script queries.
 
-### Step 2: Install Python Dependencies
-```powershell
-cd backend
-pip install -r requirements.txt
-cd ..
-```
+### Tenant Isolation & Access Control
+- **Logical Tenant Scoping (No User Auth):** Uploaded documents are isolated per `user_id` (supplied via form/query parameter or `X-User-Id` header, generated client-side in `localStorage`). Documents uploaded without a `user_id` (`NULL`) are treated as shared across sessions, while user-scoped uploads remain filtered to that `user_id`. This is **logical tenant isolation**, not cryptographic authentication (there is no login/JWT layer).
+- **Admin/Eval Protection:** `/evaluation/summary` requires an `X-API-Key` header matching `EVAL_API_KEY`.
+- **Local Binding:** [run.py](run.py) binds to `127.0.0.1` by default so the local server is not exposed on LAN interfaces unless explicitly configured.
 
-### Step 3: Configure Ollama & Local Model
-1. Ensure Ollama is running:
-   ```powershell
-   ollama serve
-   ```
-2. Verify or pull the required model:
-   ```powershell
-   ollama pull qwen2.5:3b
-   ```
+---
 
-### Step 4: Environment Configuration
-Copy `.env.example` to `backend/.env` if not already present:
-```powershell
-copy backend\.env.example backend\.env
-```
-Ensure the following key settings:
-```ini
-OLLAMA_MODEL=qwen2.5:3b
-OLLAMA_BASE_URL=http://localhost:11434
-ENVIRONMENT=development
+## Technology Stack
+
+- **API & Server:** FastAPI `0.141.1`, Uvicorn `0.52.4`, Pydantic `2.10.3` / `pydantic-settings`
+- **Retrieval & Ranking:** `rank-bm25`, `faiss-cpu` (optional) + `numpy` cosine fallback, `sentence-transformers` (`paraphrase-multilingual-MiniLM-L12-v2`, `ms-marco-MiniLM-L-6-v2`)
+- **PDF & NLP:** `PyMuPDF==1.24.13`, `pypdf>=6.0.0`, `langdetect`, `nltk`, `scipy`
+- **Local LLM:** Ollama (`qwen2.5:3b` active; `gemma:2b` fallback default in `config.py`)
+- **Storage & UI:** SQLite (WAL mode) + Vanilla HTML5/CSS3/ES6 JS SPA
+- **Testing:** `pytest`, `pytest-asyncio`, `httpx`
+
+---
+
+## Project Directory Structure
+
+```text
+IndicRAG-QA/
+├── run.py                          # Quick launcher (default: 127.0.0.1:8000)
+├── STATUS.md                       # Runtime health & fallback verification ledger
+├── .gitignore
+├── backend/
+│   ├── .env.example                # Environment variable template
+│   ├── pyproject.toml              # Pytest configuration
+│   ├── requirements.txt            # Pinned Python dependencies
+│   ├── app/
+│   │   ├── main.py                 # Uvicorn ASGI forwarder
+│   │   ├── api/main.py             # FastAPI endpoints & static SPA mount
+│   │   ├── core/                   # Settings, SQLite schema, logging
+│   │   ├── ingestion/              # PDF/table extractors, chunking, pipeline
+│   │   ├── query/                  # Multilingual processor, event resolver, feedback repair
+│   │   ├── retrieval/              # BM25/FAISS/NumPy engine, RRF, CECI, multi-hop, orchestrator
+│   │   ├── generation/             # Ollama client, prompt builder, citation grounding
+│   │   ├── evaluation/             # Metrics, dataset loader, model verifier
+│   │   ├── calibration/            # Exploratory threshold calibration
+│   │   └── models/schemas.py       # Pydantic request/response & domain models
+│   ├── data/
+│   │   ├── dataset/                # Evaluation CSV/JSONL benchmarks
+│   │   ├── experiments/            # Frozen milestone metrics & manifests (m4–m10)
+│   │   ├── official/               # Place official institutional PDFs here (gitignored)
+│   │   ├── uploads/                # User-uploaded PDFs (gitignored)
+│   │   ├── indexes/                # Saved BM25/FAISS/NumPy indexes (gitignored)
+│   │   └── db/                     # SQLite database (gitignored)
+│   └── tests/                      # 19 pytest test modules (279 collected tests)
+├── frontend/
+│   └── index.html                  # Standalone SPA served at /
+├── docs/                           # Architecture, evaluation reports, and UI screenshots
+└── scripts/                        # Evaluation, corpus ingestion, and audit scripts
 ```
 
 ---
 
-## 6. Running the Application
+## Installation & Setup
 
-### Start the Integrated Backend and Frontend
-From the project root:
-```powershell
-python -m uvicorn backend.app.api.main:app --host 0.0.0.0 --port 8000
+### 1. Clone the Repository
+```bash
+git clone https://github.com/Anish-IT-eng/IndicRAG-QA-Evidence-Grounded-Cross-Lingual-Question-Answering-for-Indic-and-Code-Mixed-Languages.git
+cd IndicRAG-QA-Evidence-Grounded-Cross-Lingual-Question-Answering-for-Indic-and-Code-Mixed-Languages
 ```
-- **Web Application UI:** Open your browser at [http://localhost:8000/](http://localhost:8000/)
-- **Interactive Swagger API Docs:** Open [http://localhost:8000/api/docs](http://localhost:8000/api/docs)
-- **API Health Check:** Open [http://localhost:8000/health](http://localhost:8000/health)
 
-*(Note: The frontend is a standalone single-page application served directly by FastAPI. Zero Node.js, npm, or Docker build steps are required.)*
+### 2. Install Python Dependencies
+Tested on Python 3.13.5 (Anaconda) and Python 3.10+.
+```bash
+pip install -r backend/requirements.txt
+```
+*(Note: `PyMuPDF==1.24.13` is pinned for Windows Application Control compatibility; `pypdf` acts as a pure-Python fallback. If `faiss-cpu` native DLLs are blocked by OS policy, the retrieval engine automatically uses its vectorized NumPy fallback.)*
+
+### 3. Configure Ollama & Local LLM
+```bash
+ollama serve
+ollama pull qwen2.5:3b
+```
+
+### 4. Configure Environment Variables
+Copy the environment template to `.env` in the project root (where `python run.py` loads it):
+
+**Windows (PowerShell / CMD):**
+```powershell
+copy backend\.env.example .env
+```
+
+**Linux / macOS:**
+```bash
+cp backend/.env.example .env
+```
+
+Update `OLLAMA_MODEL=qwen2.5:3b` in `.env` if you are using `qwen2.5:3b` instead of the `gemma:2b` default.
+
+### 5. (Optional) Ingest Official Corpus PDFs
+Place institutional PDFs in `backend/data/official/` and run:
+```bash
+python scripts/ingest_official.py
+```
 
 ---
 
-## 7. Example Queries & Supported Languages
+## Running the Application
 
-| Query Language | Example Prompt | Expected Grounded Behavior |
-|:---|:---|:---|
-| **English** | `When do odd semester end semester examinations start and finish?` | Retrieves Academic Calendar Page 4; returns 10-12-2026 to 22-12-2026. |
-| **Hindi (Devanagari)** | `विषम सेमेस्टर की अंतिम परीक्षाएं कब शुरू और समाप्त होती हैं?` | Cross-lingually maps query to Odd Semester End Examinations; returns 10-12-2026 to 22-12-2026. |
-| **Romanized Hindi** | `Visham semester ki antim pariksha kab shuru aur samapt hoti hai?` | Normalizes Romanized Hindi and extracts correct examination dates. |
-| **Code-Mixed Hinglish** | `Odd semester examinations ki start date aur end date kya hai?` | Disambiguates event target and returns Page 4 dates with citations. |
-| **Multi-Hop Regulatory** | `Can attendance be relaxed due to medical reasons and what conditions must be satisfied?` | Connects Clause 30.1(v) conditions (two weeks continuous illness, medical certificate, max 10% relaxation). |
-| **Upload-Grounded QA** | `What is the mandatory lab rule attendance percentage for Course AI-401?` | Answers exclusively from user-uploaded syllabus/policy PDF (Stage 1). |
-| **Safe Abstention** | `What is the university policy regarding operating commercial supersonic drones on campus grounds?` | Safely abstains with institutional notice (UNANSWERABLE). Zero hallucination. |
+Start both the FastAPI backend and the standalone web UI from the repository root:
+```bash
+python run.py
+```
+*(Use `python run.py --port 8080` to change the port; host defaults to `127.0.0.1`.)*
+
+- **Web UI:** [http://127.0.0.1:8000/](http://127.0.0.1:8000/)
+- **Swagger API Docs:** [http://127.0.0.1:8000/api/docs](http://127.0.0.1:8000/api/docs)
+- **Health Check:** [http://127.0.0.1:8000/api/health](http://127.0.0.1:8000/api/health)
 
 ---
 
-## 8. Verification & Testing
+## API Reference
 
-### 1. Run Backend Unit & Integration Tests
-```powershell
-pytest backend/tests/test_api.py -v
-```
-*(Verifies 13/13 API endpoints, root UI mounting, upload, status, and cascading deletion.)*
-
-### 2. Run Sequential Fallback Scenarios
-```powershell
-pytest backend/tests/test_sequential_retrieval_fallback.py -v
-```
-*(Verifies 9/9 sequential fallback scenarios, tenant isolation, and multi-condition disclosure.)*
-
-### 3. Run R6 Stage 2.1 Multilingual Regression Suite
-```powershell
-python scripts/test_r6_stage2_1_regression.py
-```
-*(Verifies 8/8 regression tests including English, Hindi, Hinglish, registration negative tests, and boundary invariants.)*
-
-### 4. Run Final End-to-End Acceptance Suite
-```powershell
-python scripts/run_final_e2e_acceptance.py
-```
-*(Executes all 9 full end-to-end tests A through I covering startup, upload, QA, multilingual reasoning, abstention, feedback repair, tenant security, and regression.)*
+| Method | Endpoint | Purpose |
+| :--- | :--- | :--- |
+| `GET` | `/health`, `/api/health` | Service health, Ollama reachability, and DB/index counts |
+| `GET` | `/documents` | List ingested documents (filterable by `source_type` and `user_id`) |
+| `POST` | `/uploads` | Upload and index a user PDF (`multipart/form-data`, optional `wait=true`) |
+| `GET` | `/documents/{document_id}/status` | Poll ingestion status for an uploaded document |
+| `GET` | `/documents/{document_id}/passages` | Inspect extracted passages and page metadata |
+| `DELETE` | `/documents/{document_id}` | Cascading delete from SQLite, relationship graph, and indexes |
+| `POST` | `/query` | Execute 3-stage sequential RAG QA and return grounded citations |
+| `GET` | `/evaluation/summary` | Protected evaluation summary (`X-API-Key` required) |
 
 ---
 
-## 9. Project Deliverables & Submission Documentation
+## Evaluation & Measured Results
 
-Detailed architectural reports, audits, and formal documentation are located in the `docs/` directory:
-- [docs/FINAL_PROJECT_ARCHITECTURE.md](docs/FINAL_PROJECT_ARCHITECTURE.md): Complete system architecture, data flows, and schema models.
-- [docs/FINAL_IMPLEMENTATION_REPORT.md](docs/FINAL_IMPLEMENTATION_REPORT.md): Complete feature inventory and code modification audit.
-- [docs/FINAL_TEST_REPORT.md](docs/FINAL_TEST_REPORT.md): Granular breakdown of unit, smoke, regression, and acceptance test results.
-- [docs/FINAL_LIMITATIONS_AND_FUTURE_WORK.md](docs/FINAL_LIMITATIONS_AND_FUTURE_WORK.md): Identified boundaries, trade-offs, and future research directions.
-- [docs/PROJECT_FINAL_STATUS.md](docs/PROJECT_FINAL_STATUS.md): Formal sign-off and status declaration (`SUBMISSION_READY`).
-- [docs/final_project_architecture_audit.md](docs/final_project_architecture_audit.md): Pre-implementation repository audit and gap analysis.
+All metrics below are taken directly from recorded experiment outputs in `backend/data/experiments/`.
+
+### 1. Retrieval Baseline Comparison (`m4_metrics_summary.json`, 13 answerable queries)
+| Retriever | Hit@1 | Hit@3 | Hit@5 | MRR | nDCG@5 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| BM25 Only | 30.77% | 61.54% | 69.23% | 0.4808 | 0.5210 |
+| Dense Only (`MiniLM-L12-v2`) | 23.08% | 46.15% | 61.54% | 0.3718 | 0.3691 |
+| **Hybrid RRF (BM25 + Dense)** | 15.38% | **76.92%** | **92.31%** | 0.4705 | **0.5561** |
+
+### 2. Cross-Lingual End-to-End Audit (`m10_phase_h_metrics.json`, 240 queries: 180 answerable + 60 unanswerable)
+Evaluated across 60 intent groups in 4 languages (`en`, `hi`, `hi-Latn`, `en-hi`) using local `qwen2.5:3b` on CPU:
+
+| Metric | Production (`ConfigA_Production`) | Adaptive Hindi Routing (`ConfigB_AdaptiveE6b`) |
+| :--- | :---: | :---: |
+| **Overall Hit@5 / MRR** | 10.00% / 0.0931 | **11.11% / 0.1083** |
+| **Devanagari Hindi Hit@5** | 4.44% (2/45) | **8.89% (4/45)** |
+| **English Combined Answer Success** | 62.22% (28/45) | 62.22% (28/45) |
+| **Hinglish (`en-hi`) Answer Success** | 37.78% (17/45) | 37.78% (17/45) |
+| **Romanized Hindi (`hi-Latn`) Success** | 31.11% (14/45) | 31.11% (14/45) |
+| **Devanagari Hindi (`hi`) Success** | 0.00% (0/45) | **4.44% (2/45)** |
+| **Correct Abstention Rate (Unanswerable)** | 96.67% (58/60) | 96.67% (58/60) |
+| **False Answer Rate on Unanswerable** | 3.33% (2/60) | 3.33% (2/60) |
+| **Citation Page Accuracy** | 98.15% (53/54) | **98.25% (56/57)** |
+| **Supported Claims (Answered Queries)** | 100% (82/82) | 100% (85/85) |
+
+---
+
+## Testing
+
+Run the backend test suite (`279` tests collected across 19 files in `backend/tests/`):
+```bash
+pytest backend/tests/ -v
+```
+Run targeted suites (e.g., API, sequential fallback, or NumPy dense retrieval fallback):
+```bash
+pytest backend/tests/test_api.py backend/tests/test_dense_retrieval_fallback.py backend/tests/test_sequential_retrieval_fallback.py -v
+```
+
+---
+
+## Limitations & Future Work
+
+- **Devanagari Cross-Lingual Recall Gap:** While adaptive bi-encoder routing doubles Devanagari `Hit@5` (4.44% → 8.89%) without regressing Latin-script queries, cross-lingual recall against English-only PDFs remains low and requires query translation or cross-lingual fine-tuning.
+- **English-Trained Reranker:** `ms-marco-MiniLM-L-6-v2` is English-only; replacing it with a multilingual cross-encoder (e.g., `BAAI/bge-reranker-v2-m3`) is a natural next step when hardware budget allows.
+- **CPU Inference Latency:** Cold local CPU generation with `qwen2.5:3b` averages ~88–90s when invoked; GPU acceleration or smaller quantized models would substantially reduce latency.
+- **Authentication:** `user_id` scoping is currently client-supplied; production multi-user deployment should add server-side authentication (JWT/OAuth2).
+
+---
+
+## Documentation
+
+- [System Architecture](docs/FINAL_PROJECT_ARCHITECTURE.md)
+- [Implementation Summary](docs/FINAL_IMPLEMENTATION_REPORT.md)
+- [Test & Verification Report](docs/FINAL_TEST_REPORT.md)
+- [Generic PDF & Retrieval Fix Report](docs/RETRIEVAL_FIX_REPORT.md)
+- [Research Report](docs/indicrag_qa_final_research_report.md)
+- [Limitations & Future Work](docs/FINAL_LIMITATIONS_AND_FUTURE_WORK.md)
+
+Additional UI previews: [Chat View](docs/ui_screenshot_chat.png) · [Upload Modal](docs/ui_screenshot_upload_modal.png)
+
+---
+
+## Author & License
+
+**Author:** Anish Nadendla  
+**License:** Licensed under the [MIT License](LICENSE).
