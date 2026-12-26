@@ -270,4 +270,5 @@ Additional UI previews: [Chat View](docs/ui_screenshot_chat.png) · [Upload Moda
 ## Author & License
 
 **Author:** Anish Nadendla  
+**Profiles:** [GitHub](https://github.com/Anish-IT-eng) · [LinkedIn](https://linkedin.com/in/anishnadendla/)  
 **License:** Licensed under the [MIT License](LICENSE).
