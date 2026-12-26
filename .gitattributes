@@ -1,0 +1,5 @@
+# Frozen benchmark files are checksummed with CRLF line endings
+backend/data/dataset/final_verified_dataset.csv text eol=crlf
+backend/data/dataset/m6_benchmark_qualification.csv text eol=crlf
+backend/data/dataset/m6_expanded_benchmark_n60.csv text eol=crlf
+backend/data/dataset/m6_phase3_negative_candidates.csv text eol=crlf
