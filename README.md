@@ -134,8 +134,8 @@ IndicRAG-QA/
 
 ### 1. Clone the Repository
 ```bash
-git clone https://github.com/Anish-IT-eng/IndicRAG-QA-Evidence-Grounded-Cross-Lingual-Question-Answering-for-Indic-and-Code-Mixed-Languages.git
-cd IndicRAG-QA-Evidence-Grounded-Cross-Lingual-Question-Answering-for-Indic-and-Code-Mixed-Languages
+git clone https://github.com/Anish-IT-eng/IndicRAG.git
+cd IndicRAG
 ```
 
 ### 2. Install Python Dependencies
